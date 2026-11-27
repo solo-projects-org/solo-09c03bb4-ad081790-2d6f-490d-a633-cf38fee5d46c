@@ -109,3 +109,143 @@ def test_recheck_422_on_nan_target():
         headers={"content-type": "application/json"},
     )
     assert resp.status_code == 422
+
+
+def test_recheck_interpolated_query_hits_temp_sample_decimal():
+    # 回归缺陷 1: 压力插值经过时刻 + 滞后, 按请求 JSON 的十进制值恰好命中
+    # 温度样点(若按二进制浮点, 查询时刻会变成 0.21000000000000002 被误判超范围)。
+    body = {
+        "downcast": {
+            "pressure": [{"t": 0, "pressure": 0}, {"t": 1, "pressure": 10}],
+            "temperature": [
+                {"t": 0, "temperature": 20.0},
+                {"t": 0.21, "temperature": 18.0},
+            ],
+        },
+        "upcast": {
+            "pressure": [{"t": 10, "pressure": 10}, {"t": 11, "pressure": 0}],
+            "temperature": [
+                {"t": 10, "temperature": 15.0},
+                {"t": 11.19, "temperature": 13.0},
+            ],
+        },
+        "pressures": [0.1],
+        "temp_lag_seconds": 0.2,
+        "max_interp_gap_seconds": 1.0,
+    }
+    resp = client.post("/api/v1/ctd/recheck", json=body)
+    assert resp.status_code == 200
+    (res,) = resp.json()["results"]
+    assert res["status"] == "ok"
+    down = res["downcast"]
+    assert down["crossing"]["time"] == 0.01
+    assert down["temperature_query_time"] == 0.21
+    # 恰好命中样点: 依据只列该一条温度记录, 取值就是该读数
+    assert down["temperature_points"] == [{"t": 0.21, "temperature": 18.0}]
+    assert down["temperature"] == 18.0
+    assert res["upcast"]["temperature_points"] == [
+        {"t": 11.19, "temperature": 13.0}
+    ]
+    assert res["delta_temperature"] == 13.0 - 18.0
+
+
+def test_recheck_gap_equal_to_limit_allowed_decimal():
+    # 回归缺陷 2: 温度采样间隔按十进制恰好等于上限(0.3s)时允许插值;
+    # 旧实现按二进制浮点得到 0.30000000000000004 > 0.3, 误报超限。
+    body = {
+        "downcast": {
+            "pressure": [{"t": 0, "pressure": 0}, {"t": 1, "pressure": 10}],
+            "temperature": [
+                {"t": 0.1, "temperature": 20.0},
+                {"t": 0.4, "temperature": 17.0},
+            ],
+        },
+        "upcast": {
+            "pressure": [{"t": 10, "pressure": 10}, {"t": 11, "pressure": 0}],
+            "temperature": [
+                {"t": 10.5, "temperature": 15.0},
+                {"t": 10.8, "temperature": 12.0},
+            ],
+        },
+        "pressures": [2.5],
+        "temp_lag_seconds": 0,
+        "max_interp_gap_seconds": 0.3,
+    }
+    resp = client.post("/api/v1/ctd/recheck", json=body)
+    assert resp.status_code == 200
+    (res,) = resp.json()["results"]
+    assert res["status"] == "ok"
+    assert res["downcast"]["temperature"] == 18.5
+    # 采样依据与实际取值一致: 列出间隔两侧的两条温度记录
+    assert res["downcast"]["temperature_points"] == [
+        {"t": 0.1, "temperature": 20.0},
+        {"t": 0.4, "temperature": 17.0},
+    ]
+    assert res["upcast"]["temperature"] == 12.5
+
+
+def test_recheck_gap_strictly_over_limit_rejected_decimal():
+    # 同一组数据, 上限收紧到 0.29s: 间隔严格超限, 仍不给温差
+    body = {
+        "downcast": {
+            "pressure": [{"t": 0, "pressure": 0}, {"t": 1, "pressure": 10}],
+            "temperature": [
+                {"t": 0.1, "temperature": 20.0},
+                {"t": 0.4, "temperature": 17.0},
+            ],
+        },
+        "upcast": {
+            "pressure": [{"t": 10, "pressure": 10}, {"t": 11, "pressure": 0}],
+            "temperature": [
+                {"t": 10.5, "temperature": 15.0},
+                {"t": 10.8, "temperature": 12.0},
+            ],
+        },
+        "pressures": [2.5],
+        "temp_lag_seconds": 0,
+        "max_interp_gap_seconds": 0.29,
+    }
+    resp = client.post("/api/v1/ctd/recheck", json=body)
+    assert resp.status_code == 200
+    (res,) = resp.json()["results"]
+    assert res["status"] == "no_delta"
+    assert "超过允许的最大插值间隔" in res["reason"]
+    assert res["downcast"]["crossing_count"] == 1
+
+
+def test_recheck_distinct_decimal_times_not_merged():
+    # 查询时刻真正略超末条温度样点时仍判超范围: 不把不同时刻当同值。
+    # 用原始 JSON 文本提交, 保留长十进制字面量(0.25 vs 0.24999999999999999)。
+    body = (
+        b'{"downcast": {"pressure": [{"t": 0, "pressure": 0}, {"t": 1, "pressure": 10}],'
+        b' "temperature": [{"t": 0, "temperature": 20.0},'
+        b' {"t": 0.24999999999999999, "temperature": 18.0}]},'
+        b' "upcast": {"pressure": [{"t": 10, "pressure": 10}, {"t": 11, "pressure": 0}],'
+        b' "temperature": [{"t": 10, "temperature": 15.0},'
+        b' {"t": 10.75, "temperature": 13.0}]},'
+        b' "pressures": [2.5], "temp_lag_seconds": 0, "max_interp_gap_seconds": 5}'
+    )
+    resp = client.post(
+        "/api/v1/ctd/recheck",
+        content=body,
+        headers={"content-type": "application/json"},
+    )
+    assert resp.status_code == 200
+    (res,) = resp.json()["results"]
+    assert res["status"] == "no_delta"
+    assert "不外推" in res["reason"]
+
+
+def test_recheck_preserves_field_types_and_validation():
+    # 字段与校验规则不变: 422 路径仍由 pydantic 模型把关; 200 响应字段类型不变。
+    body = _valid_body()
+    resp = client.post("/api/v1/ctd/recheck", json=body)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert set(data) == {
+        "temp_lag_seconds", "max_interp_gap_seconds", "result_count", "results",
+    }
+    r = data["results"][0]
+    assert isinstance(r["pressure"], float)
+    assert isinstance(r["downcast"]["crossing_times"], list)
+    assert isinstance(r["downcast"]["crossing_times_truncated"], bool)

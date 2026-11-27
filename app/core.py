@@ -12,11 +12,18 @@
   用本段温度读数线性取值; 不跨超过上限的采样间隔, 不外推;
 - 经过次数只由压力记录决定, 温度缺失不影响经过次数的统计;
 - 批量核对不为每个压力重扫原始记录(见 find_crossings_batch)。
+
+数值口径:
+- 接口层把请求 JSON 中的十进制数解析为 Decimal 后传入本模块, 所有判定与
+  插值均按十进制精确值进行, 不使用二进制浮点近似;
+- "恰好相等"(待核压力命中采样点、插值时刻命中温度样点、间隔等于上限)都按
+  十进制精确相等判定, 不做容差合并, 不同的时刻或压力不会被当成同值。
 """
 from __future__ import annotations
 
 import bisect
 from dataclasses import dataclass
+from decimal import Decimal, localcontext
 
 # 经过方式
 KIND_LINEAR = "linear"  # 相邻压力点线性插值得到的经过
@@ -26,12 +33,42 @@ KIND_DWELL = "dwell"    # 恒压停留中的采样点(每点算一次)
 # 响应中最多列出的经过时刻个数, 防止恒压停留样本过多时报文过大
 MAX_LISTED_CROSSING_TIMES = 50
 
+# 十进制运算的有效数字上限。请求里的十进制数都是有限位, 线性插值只含一次
+# 除法, 50 位对任何实际采样精度都绰绰有余; 比较与恰好命中仍按精确数学值。
+_DECIMAL_PRECISION = 50
+
+
+def to_decimal(value) -> Decimal:
+    """把入口数值统一转为 Decimal。
+
+    接口层传入的是按请求 JSON 十进制字面量解析出的 Decimal; 这里同时兼容
+    int/float(测试与直接调用本模块的场景), float 经 str() 转换, 避免引入
+    二进制噪声。
+    """
+    if isinstance(value, Decimal):
+        return value
+    if isinstance(value, bool):
+        # bool 是 int 的子类, 接口层已由 pydantic 拒绝, 这里兜底显式报错
+        raise TypeError("布尔值不是有效数值")
+    if isinstance(value, (int, float)):
+        return Decimal(str(value))
+    if isinstance(value, str):
+        # 兼容直接以十进制字符串调用本模块的场景(接口层传入的已是 Decimal)
+        return Decimal(value)
+    raise TypeError(f"无法按十进制数值处理: {value!r}")
+
+
+def _to_decimal_list(values, name: str) -> list:
+    if not isinstance(values, (list, tuple)):
+        raise TypeError(f"{name} 必须是数值序列")
+    return [to_decimal(v) for v in values]
+
 
 @dataclass(frozen=True)
 class Crossing:
     """一次经过目标压力的事件。"""
 
-    time: float
+    time: Decimal
     kind: str
     # 用到的压力记录 ((t, pressure), ...), linear 为 2 条, 其余为 1 条
     points: tuple
@@ -73,8 +110,13 @@ def find_crossings_batch(times, pressures, targets):
     2. 一趟扫描所有相邻区间, 对已排序的待核压力二分, 找出落入开区间
        (min(p_i, p_{i+1}), max(p_i, p_{i+1})) 的全部目标并线性插值经过时刻。
 
-    返回 {目标压力: [Crossing, ...]}, 每个列表按经过时刻排序。
+    所有比较与插值按十进制精确值进行。返回 {目标压力: [Crossing, ...]},
+    每个列表按经过时刻排序。
     """
+    times = _to_decimal_list(times, "times")
+    pressures = _to_decimal_list(pressures, "pressures")
+    targets = _to_decimal_list(targets, "targets")
+
     uniq = sorted(set(targets))
     events = {p: [] for p in uniq}
     n = len(times)
@@ -101,20 +143,23 @@ def find_crossings_batch(times, pressures, targets):
         i = j + 1
 
     # 2) 符号变化区间: 区间只扫一趟, 目标压力二分定位
-    for i in range(n - 1):
-        p0, p1 = pressures[i], pressures[i + 1]
-        lo, hi = (p0, p1) if p0 < p1 else (p1, p0)
-        if lo == hi:
-            continue  # 恒值区间不产生插值经过, 停留已在游程中统计
-        left = bisect.bisect_right(uniq, lo)   # 目标须严格大于 lo
-        right = bisect.bisect_left(uniq, hi)   # 目标须严格小于 hi
-        for k in range(left, right):
-            target = uniq[k]
-            frac = (target - p0) / (p1 - p0)
-            tc = times[i] + frac * (times[i + 1] - times[i])
-            events[target].append(
-                Crossing(tc, KIND_LINEAR, ((times[i], p0), (times[i + 1], p1)))
-            )
+    with localcontext() as ctx:
+        ctx.prec = _DECIMAL_PRECISION
+        for i in range(n - 1):
+            t0, t1 = times[i], times[i + 1]
+            p0, p1 = pressures[i], pressures[i + 1]
+            lo, hi = (p0, p1) if p0 < p1 else (p1, p0)
+            if lo == hi:
+                continue  # 恒值区间不产生插值经过, 停留已在游程中统计
+            left = bisect.bisect_right(uniq, lo)   # 目标须严格大于 lo
+            right = bisect.bisect_left(uniq, hi)   # 目标须严格小于 hi
+            for k in range(left, right):
+                target = uniq[k]
+                frac = (target - p0) / (p1 - p0)
+                tc = t0 + frac * (t1 - t0)
+                events[target].append(
+                    Crossing(tc, KIND_LINEAR, ((t0, p0), (t1, p1)))
+                )
 
     for ev in events.values():
         ev.sort(key=lambda c: c.time)
@@ -125,9 +170,16 @@ def interpolate_temperature(times, temps, query_time, max_gap):
     """在 query_time 处用本段温度读数线性取值。
 
     返回 (value, points, error):
-    - 成功: (温度值, 用到的 1~2 条 (t, temperature) 记录, None)
-    - 失败: (None, [], 原因); 不跨超过 max_gap 的采样间隔, 不在记录范围外外推。
+    - 成功: (温度值, 用到的 1~2 条 (t, temperature) 记录, None);
+      查询时刻与某个温度样点十进制精确相等时直接取该样点(只列该条依据)。
+    - 失败: (None, [], 原因); 采样间隔"等于"上限允许插值, 严格超过上限才
+      拒绝; 不在记录范围外外推。
     """
+    times = _to_decimal_list(times, "temperature times")
+    temps = _to_decimal_list(temps, "temperature values")
+    query_time = to_decimal(query_time)
+    max_gap = to_decimal(max_gap)
+
     m = len(times)
     if m == 0:
         return None, [], "无温度记录"
@@ -138,16 +190,20 @@ def interpolate_temperature(times, temps, query_time, max_gap):
         )
     idx = bisect.bisect_left(times, query_time)
     if idx < m and times[idx] == query_time:
+        # 恰好命中温度样点: 直接取该读数, 不做插值
         return temps[idx], [(times[idx], temps[idx])], None
     lo, hi = idx - 1, idx
     gap = times[hi] - times[lo]
     if gap > max_gap:
+        # 间隔等于上限可以插值, 仅严格超过上限才拒绝
         return None, [], (
             f"温度查询时刻 {query_time} 所在采样间隔 {gap}s "
             f"超过允许的最大插值间隔 {max_gap}s"
         )
-    frac = (query_time - times[lo]) / gap
-    value = temps[lo] + frac * (temps[hi] - temps[lo])
+    with localcontext() as ctx:
+        ctx.prec = _DECIMAL_PRECISION
+        frac = (query_time - times[lo]) / gap
+        value = temps[lo] + frac * (temps[hi] - temps[lo])
     return value, [(times[lo], temps[lo]), (times[hi], temps[hi])], None
 
 
@@ -200,11 +256,33 @@ def _segment_report(events, series: SegmentSeries, temp_lag, max_gap, label):
 
 def recheck_job(downcast: SegmentSeries, upcast: SegmentSeries,
                 pressures, temp_lag, max_gap):
-    """核对一次作业: 对每个待核压力给出回收减下放的温差或失败原因。"""
+    """核对一次作业: 对每个待核压力给出回收减下放的温差或失败原因。
+
+    入参与中间量一律按十进制精确值处理; 报告中数值仍以 Decimal 承载,
+    由接口层的响应模型按原字段类型(float)输出。
+    """
+    # 压力序列在经过判定前必须转换; 温度序列沿用懒转换: 只在恰好经过一次、
+    # 真正取值时才由 interpolate_temperature 转换(无压力记录/多次经过不读温度)。
+    downcast = SegmentSeries(
+        pressure_times=_to_decimal_list(downcast.pressure_times, "downcast.pressure.t"),
+        pressure_values=_to_decimal_list(downcast.pressure_values, "downcast.pressure"),
+        temperature_times=list(downcast.temperature_times),
+        temperature_values=list(downcast.temperature_values),
+    )
+    upcast = SegmentSeries(
+        pressure_times=_to_decimal_list(upcast.pressure_times, "upcast.pressure.t"),
+        pressure_values=_to_decimal_list(upcast.pressure_values, "upcast.pressure"),
+        temperature_times=list(upcast.temperature_times),
+        temperature_values=list(upcast.temperature_values),
+    )
+    pressures = _to_decimal_list(pressures, "pressures")
+    temp_lag = to_decimal(temp_lag)
+    max_gap = to_decimal(max_gap)
+
     downcast.validate("downcast")
     upcast.validate("upcast")
 
-    # 待核压力去重并保持提交顺序
+    # 待核压力去重并保持提交顺序(十进制精确相等才视为重复, 不合并不同压力)
     ordered_targets = list(dict.fromkeys(pressures))
 
     down_events = find_crossings_batch(
